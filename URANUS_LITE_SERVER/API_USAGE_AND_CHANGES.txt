@@ -222,7 +222,7 @@ GET /exchanges                     -> قائمة الـ 10 بورصات المت
 GET /exchange/{slug}/stocks        -> أسهم بورصة محددة (مثل casablanca, nasdaq, saudi)
 GET /casablanca/stocks             -> أسهم بورصة الدار البيضاء مع مؤشر MASI
 GET /casablanca/price/{symbol}     -> سعر سهم في بورصة الدار البيضاء (مثل ATW, IAM)
-GET /casablanca/history/{symbol}?days=30 -> شارت لسهم كازا أو MASI
+GET /casablanca/history/{symbol}?days=30 -> شموع تاريخية حقيقية (OHLCV) لسهم كازا أو MASI (يدعم أيضاً range=1d|1w|1mo|3mo|1y و interval=15m|1h|1d|1wk، ويعيد candles و points معاً)
 GET /indices                       -> أسعار المؤشرات الـ 12 الكبرى
 GET /indices/history/{slug}?range=1mo&interval=1d -> شارت مؤشر
 
@@ -289,4 +289,14 @@ GET /stocks/search?q={query}       -> بحث داخل الأسهم الأمري�
        @GET("search")
        suspend fun searchAll(@Query("q") query: String): SearchResponse
    }
+
+3. تحسينات الأداء المضافة في السيرفر (GZip + Cache-Control CDN):
+   - ضغط GZip تلقائي لكل رد أكبر من 500 بايت لتقليل حجم البيانات على الموبايل.
+   - ترويسات Cache-Control جاهزة لكاش الأندرويد (OkHttp Cache) و Vercel Edge CDN:
+     * /fx/rate-on-date  -> max-age=3600, s-maxage=86400
+     * /sync/rates & /fx -> max-age=60, s-maxage=180
+     * /metals           -> max-age=30, s-maxage=60
+     * /crypto/*         -> max-age=5, s-maxage=15
+     * /stocks/price & /casablanca & /indices -> max-age=15, s-maxage=30
+     * /health و POST /portfolio/value        -> no-store
 ================================================================================

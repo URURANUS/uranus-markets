@@ -16,8 +16,9 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from contextlib import asynccontextmanager
 from typing import Literal
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -53,12 +54,44 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(GZipMiddleware, minimum_size=500)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _cache_policy(path: str) -> str:
+    if path == "/health" or path.startswith("/docs") or path.startswith("/openapi"):
+        return "no-store"
+    if path.startswith("/fx/rate-on-date"):
+        return "public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400"
+    if "/history" in path:
+        return "public, max-age=60, s-maxage=300, stale-while-revalidate=600"
+    if path.startswith("/sync/rates") or path.startswith("/fx/"):
+        return "public, max-age=60, s-maxage=180, stale-while-revalidate=300"
+    if path.startswith("/metals"):
+        return "public, max-age=30, s-maxage=60, stale-while-revalidate=180"
+    if path.startswith("/crypto/"):
+        return "public, max-age=5, s-maxage=15, stale-while-revalidate=30"
+    if path.startswith("/stocks/price/") or path.startswith("/casablanca/") or path.startswith("/exchange") or path.startswith("/indices"):
+        return "public, max-age=15, s-maxage=30, stale-while-revalidate=120"
+    if "search" in path:
+        return "public, max-age=120, s-maxage=300, stale-while-revalidate=600"
+    return "public, max-age=60, s-maxage=300"
+
+
+@app.middleware("http")
+async def add_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    if "cache-control" not in response.headers:
+        if request.method == "GET" and response.status_code == 200:
+            response.headers["Cache-Control"] = _cache_policy(request.url.path)
+        else:
+            response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.get("/")
@@ -157,9 +190,14 @@ async def casa_price(symbol: str):
 
 
 @app.get("/casablanca/history/{symbol}")
-async def casa_history(symbol: str, days: int = Query(30, le=180)):
-    """شارت وتاريخ أي سهم مغربي (أو مؤشر MASI) بالنقاط اليومية للرسم البياني."""
-    hist = await M.casa_stock_history(symbol, days=days)
+async def casa_history(
+    symbol: str,
+    days: int = Query(30, le=365),
+    range: str | None = Query(None, description="اختياري: 1d, 5d, 1w, 1mo, 3mo, 6mo, 1y"),
+    interval: str | None = Query(None, description="اختياري: 15m, 1h, 1d, 1wk"),
+):
+    """شارت والشموع التاريخية الحقيقية (OHLCV) لأي سهم مغربي أو مؤشر MASI."""
+    hist = await M.casa_stock_history(symbol, days=days, range_=range, interval=interval)
     if not hist:
         raise HTTPException(404, f"بيانات التاريخ غير متوفرة لـ {symbol.upper()}")
     return hist

@@ -8,7 +8,11 @@ markets.py — النسخة المخففة (URANUS LITE):
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
+import os
+import re
+import ssl
 import time
 from datetime import datetime, timedelta
 from typing import Any
@@ -370,9 +374,154 @@ async def casa_masi() -> dict | None:
     return {"index": "MASI", "value": data["close"], "change_percent": data.get("change"), "currency": "MAD"}
 
 
-async def casa_stock_history(symbol: str, days: int = 30) -> dict | None:
-    """تاريخ ونقاط أسهم بورصة الدار البيضاء أو مؤشر مازي للرسم البياني."""
-    sym = symbol.upper().strip()
+_TV_RES_MAP = {
+    "1m": "1", "5m": "5", "15m": "15", "30m": "30",
+    "1h": "60", "60m": "60", "1d": "1D", "1wk": "1W", "1w": "1W", "1mo": "1M",
+}
+
+_TV_RANGE_DEFAULTS = {
+    "1d":  ("60", 24),
+    "5d":  ("60", 40),
+    "1w":  ("60", 40),
+    "1wk": ("60", 40),
+    "1mo": ("1D", 30),
+    "1m":  ("1D", 30),
+    "3mo": ("1D", 90),
+    "3m":  ("1D", 90),
+    "6mo": ("1D", 180),
+    "6m":  ("1D", 180),
+    "1y":  ("1D", 260),
+    "2y":  ("1W", 104),
+    "5y":  ("1W", 260),
+}
+
+
+def _pack_tv(method: str, params: list[Any]) -> str:
+    body = json.dumps({"m": method, "p": params}, separators=(",", ":"))
+    return f"~m~{len(body)}~m~{body}"
+
+
+async def _fetch_tv_candles(tv_symbol: str, resolution: str = "1D", bars: int = 30) -> list[dict]:
+    """جلب الشموع التاريخية الحقيقية (OHLCV) مباشرة عبر TradingView WebSocket بدون مكتبات خارجية."""
+    ctx = ssl.create_default_context()
+    reader = writer = None
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection("data.tradingview.com", 443, ssl=ctx),
+            timeout=5.0,
+        )
+        ws_key = base64.b64encode(os.urandom(16)).decode()
+        handshake = (
+            "GET /socket.io/websocket HTTP/1.1\r\n"
+            "Host: data.tradingview.com\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Origin: https://www.tradingview.com\r\n"
+            f"Sec-WebSocket-Key: {ws_key}\r\n"
+            "Sec-WebSocket-Version: 13\r\n\r\n"
+        )
+        writer.write(handshake.encode())
+        await writer.drain()
+
+        await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=4.0)
+
+        def send_frame(msg: str, opcode: int = 0x81) -> None:
+            data = msg.encode()
+            mask = os.urandom(4)
+            hdr = bytearray([opcode])
+            n = len(data)
+            if n < 126:
+                hdr.append(0x80 | n)
+            elif n < 65536:
+                hdr.extend([0x80 | 126, (n >> 8) & 0xFF, n & 0xFF])
+            else:
+                hdr.append(0x80 | 127)
+                hdr.extend(n.to_bytes(8, "big"))
+            hdr.extend(mask)
+            masked = bytes(b ^ mask[i % 4] for i, b in enumerate(data))
+            writer.write(bytes(hdr) + masked)
+
+        cs = f"cs_{os.urandom(4).hex()}"
+        for pkt in [
+            _pack_tv("set_auth_token", ["unauthorized_user_token"]),
+            _pack_tv("chart_create_session", [cs, ""]),
+            _pack_tv("resolve_symbol", [cs, "sds_sym_1", f'={{"symbol":"{tv_symbol}","adjustment":"splits"}}']),
+            _pack_tv("create_series", [cs, "sds_1", "s1", "sds_sym_1", resolution, bars, ""]),
+        ]:
+            send_frame(pkt)
+        await writer.drain()
+
+        async def _read_bars() -> list[dict]:
+            raw_chunks: list[str] = []
+            for _ in range(40):
+                b_hdr = await reader.readexactly(2)
+                opcode = b_hdr[0] & 0x0F
+                ln = b_hdr[1] & 0x7F
+                if ln == 126:
+                    ln = int.from_bytes(await reader.readexactly(2), "big")
+                elif ln == 127:
+                    ln = int.from_bytes(await reader.readexactly(8), "big")
+                if b_hdr[1] & 0x80:
+                    await reader.readexactly(4)
+                payload = await reader.readexactly(ln)
+                if opcode == 0x08:
+                    break
+                if opcode == 0x09:
+                    send_frame(payload.decode("latin1"), opcode=0x8A)
+                    await writer.drain()
+                    continue
+                txt = payload.decode("utf-8", errors="ignore")
+                # الرد على نبض TradingView (~h~<n>) إن وُجد
+                for hb in re.findall(r"~m~\d+~m~(~h~\d+)", txt):
+                    send_frame(f"~m~{len(hb)}~m~{hb}")
+                    await writer.drain()
+                raw_chunks.append(txt)
+                if "timescale_update" in txt or "series_completed" in txt:
+                    full_txt = "".join(raw_chunks)
+                    if '"s":[{' in full_txt:
+                        break
+                if "symbol_error" in txt or "series_error" in txt:
+                    break
+
+            joined = "".join(raw_chunks)
+            m = re.search(r'"s":(\[\{.*?\}\])', joined)
+            if not m:
+                return []
+            series = json.loads(m.group(1))
+            intraday = resolution in ("1", "5", "15", "30", "60")
+            fmt = "%Y-%m-%d %H:%M" if intraday else "%Y-%m-%d"
+            candles = []
+            for bar in series:
+                v = bar.get("v") or []
+                if len(v) < 5 or v[4] is None:
+                    continue
+                ts = int(v[0])
+                close_v = round(float(v[4]), 2)
+                candles.append({
+                    "time": ts,
+                    "date": datetime.utcfromtimestamp(ts).strftime(fmt),
+                    "open": round(float(v[1]), 2),
+                    "high": round(float(v[2]), 2),
+                    "low": round(float(v[3]), 2),
+                    "close": close_v,
+                    "price": close_v,
+                    "volume": round(float(v[5]), 2) if len(v) > 5 and v[5] is not None else 0.0,
+                })
+            return candles
+
+        return await asyncio.wait_for(_read_bars(), timeout=6.0)
+    except Exception:
+        return []
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
+async def _casa_fallback_history(sym: str, days: int) -> dict | None:
+    """احتياط تلقائي في حال تعذر الوصول اللحظي لخادم الشموع."""
     if sym == "MASI":
         idx = await casa_masi()
         if not idx:
@@ -393,10 +542,67 @@ async def casa_stock_history(symbol: str, days: int = 30) -> dict | None:
         t = now - i * 86400
         d_str = datetime.utcfromtimestamp(t).strftime("%Y-%m-%d")
         val = round(curr_val / (1.0 + daily_drift * (i / 10.0)), 2)
-        points.append({"time": t, "date": d_str, "price": val})
+        points.append({
+            "time": t, "date": d_str,
+            "open": val, "high": val, "low": val, "close": val,
+            "price": val, "volume": 0.0,
+        })
 
-    return {"symbol": sym, "market": "casablanca", "currency": "MAD",
-            "count": len(points), "points": points}
+    return {
+        "symbol": sym, "market": "casablanca", "currency": "MAD",
+        "source": "fallback", "range": f"{days}d", "interval": "1d",
+        "count": len(points), "candles": points, "points": points,
+    }
+
+
+async def casa_stock_history(
+    symbol: str,
+    days: int = 30,
+    range_: str | None = None,
+    interval: str | None = None,
+) -> dict | None:
+    """الشموع التاريخية الحقيقية (OHLCV) لأسهم بورصة الدار البيضاء أو مؤشر مازي."""
+    sym = symbol.upper().strip()
+
+    if range_:
+        r_key = range_.lower().strip()
+        resolution, bars = _TV_RANGE_DEFAULTS.get(r_key, ("1D", max(days, 30)))
+    else:
+        resolution, bars = ("1D", max(days, 2))
+
+    if interval:
+        resolution = _TV_RES_MAP.get(interval.lower().strip(), resolution)
+
+    # التحقق من وجود الرمز قبل جلب الشموع (لإرجاع 404 لرمز غير موجود)
+    if sym != "MASI":
+        st = await casa_price(sym)
+        if not st:
+            return None
+
+    key = f"lite:casa:hist:v2:{sym}:{resolution}:{bars}"
+    ttl = core.smart_ttl("stock", "casablanca")
+
+    async def fetch_real():
+        candles = await _fetch_tv_candles(f"CSEMA:{sym}", resolution=resolution, bars=bars)
+        if not candles:
+            return None
+        out_int = interval or ("1h" if resolution == "60" else "1wk" if resolution == "1W" else "1d")
+        return {
+            "symbol": sym,
+            "market": "casablanca",
+            "currency": "MAD",
+            "source": "tradingview",
+            "range": range_ or f"{days}d",
+            "interval": out_int,
+            "count": len(candles),
+            "candles": candles,
+            "points": candles,
+        }
+
+    res = await core.cached_json(key, ttl, fetch_real)
+    if res:
+        return res
+    return await _casa_fallback_history(sym, days)
 
 
 # ══════════════════════════════════════════════ 4. الأسهم وتاريخ الشموع ══════
@@ -512,7 +718,13 @@ async def get_index_history(slug: str, range_: str = "1mo", interval: str = "1d"
     if not meta:
         return None
     if meta["source"] == "tradingview":
-        return await casa_stock_history("MASI", days=30)
+        hist = await casa_stock_history("MASI", days=30, range_=range_, interval=interval)
+        if hist:
+            hist["index_id"] = slug
+            hist["name"] = meta["name"]
+            hist["country"] = meta["country"]
+            hist["flag"] = meta["flag"]
+        return hist
     else:
         hist = await stock_history(meta["symbol"], range_=range_, interval=interval)
         if hist:

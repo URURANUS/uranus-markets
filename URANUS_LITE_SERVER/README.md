@@ -49,7 +49,7 @@
 | | `GET /exchange/{slug}/stocks` | أسهم البورصة المحددة (`america`, `france`, `canada`...) |
 | **كازا** | `GET /casablanca/stocks` | الـ 74 سهماً لبورصة الدار البيضاء بالدرهم |
 | | `GET /casablanca/price/{symbol}` | سعر سهم مغربي (`ATW`, `IAM`, `ADH`...) |
-| | `GET /casablanca/history/{symbol}` | نقاط الرسم البياني لأسهم كازا (`days=30`) |
+| | `GET /casablanca/history/{symbol}` | **شموع تاريخية حقيقية (OHLCV)** لأسهم كازا و`MASI` (`days=30` أو `range=1d|1w|1mo|3mo|1y`) |
 | **المؤشرات** | `GET /indices` | أسعار وتغيرات المؤشرات الـ 12 الرسمية للبورصات المنتقاة |
 | | `GET /indices/history/{slug}` | شارت تاريخي لأي مؤشر (`sp500`, `masi`, `cac40`, `dax`...) |
 | **الأسهم** | `GET /stocks/price/{symbol}` | السعر اللحظي لأي سهم أمريكي/كندي/أوروبي (`AAPL`, `TSLA`, `MC.PA`) |
